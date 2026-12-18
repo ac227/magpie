@@ -17,13 +17,15 @@ import (
 // after, and has_more says whether one is to come. The page is size ids
 // long unless the question asks for more (limit, which Anthropic takes),
 // and every question is kept, so a test can see what the fetch carried on
-// from.
+// from, and with what limit it asked.
 type pagedList struct {
-	mu    sync.Mutex
-	n     int
-	size  int
-	asked []string
-	fixed bool // a relay that pages its own way and takes no limit
+	mu     sync.Mutex
+	n      int
+	size   int
+	asked  []string
+	limits []string // the limit each question carried, "" for none
+	max    int      // the largest limit it takes; a larger one is a 400, as the vendor's own is
+	fixed  bool     // a relay that pages its own way and takes no limit
 }
 
 func (l *pagedList) serve(rw http.ResponseWriter, r *http.Request) {
@@ -31,6 +33,12 @@ func (l *pagedList) serve(rw http.ResponseWriter, r *http.Request) {
 	defer l.mu.Unlock()
 	after := r.URL.Query().Get("after_id")
 	l.asked = append(l.asked, after)
+	limit := r.URL.Query().Get("limit")
+	l.limits = append(l.limits, limit)
+	if n, err := strconv.Atoi(limit); l.max > 0 && err == nil && n > l.max {
+		http.Error(rw, fmt.Sprintf("limit must be between 1 and %d", l.max), http.StatusBadRequest)
+		return
+	}
 	start := 0
 	if after != "" {
 		i, err := strconv.Atoi(strings.TrimPrefix(after, "claude-"))
@@ -41,7 +49,7 @@ func (l *pagedList) serve(rw http.ResponseWriter, r *http.Request) {
 		start = i // after claude-7 the list goes on with claude-8
 	}
 	size := l.size
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && !l.fixed {
+	if n, err := strconv.Atoi(limit); err == nil && n > 0 && !l.fixed {
 		size = n
 	}
 	end := min(start+size, l.n)
@@ -192,5 +200,60 @@ func TestFetchTakesAPagedListWithoutAnIdAsNoAnswer(t *testing.T) {
 	}
 	if ms != nil {
 		t.Errorf("listed a page of the list anyway: %v", ids(ms))
+	}
+}
+
+// A vendor that takes only small pages is still read whole: the page that
+// carried PageLimit is answered 400, asked once more without a limit — the
+// form its first page was answered in — and the rest of the list is asked
+// that way too. So the whole list is had for one extra request, and the
+// error text is not read (#10593).
+func TestFetchReadsAListThatRefusesALargeLimit(t *testing.T) {
+	var l pagedList
+	l.n, l.size, l.max = 250, 100, 100 // the vendor takes 1…100, and pages 100 at a time
+	srv := httptest.NewServer(http.HandlerFunc(l.serve))
+	defer srv.Close()
+
+	ms, _, err := FetchAt(context.Background(), srv.URL+"/v1", "k", true, nil)
+	if err != nil {
+		t.Fatalf("a list that refuses limit=1000 is no answer: %v", err)
+	}
+	if want := claudeIDs(250); !slices.Equal(ids(ms), want) {
+		t.Errorf("listed %d models, want all 250", len(ms))
+	}
+	// the first page bare, the second at PageLimit (refused) and again bare,
+	// the third bare because the list has said it takes no limit
+	if want := []string{"", "1000", "", ""}; !slices.Equal(l.limits, want) {
+		t.Errorf("asked with limits %q, want %q", l.limits, want)
+	}
+	// the refused page asked again is the same page, not the one after it
+	if want := []string{"", "claude-100", "claude-100", "claude-200"}; !slices.Equal(l.asked, want) {
+		t.Errorf("asked after %q, want %q", l.asked, want)
+	}
+}
+
+// A limit the user wrote into the list's own URL is kept: the pages after
+// the first carry it, not PageLimit, so a URL written to fit a vendor's
+// cap goes on working (#10593).
+func TestFetchKeepsTheLimitAListURLCarries(t *testing.T) {
+	var l pagedList
+	l.n, l.size = 25, 20
+	srv := httptest.NewServer(http.HandlerFunc(l.serve))
+	defer srv.Close()
+
+	ms, err := FetchURL(context.Background(), srv.URL+"/v1/models?limit=5", "k", true, nil)
+	if err != nil {
+		t.Fatalf("a list with a limit of its own is no answer: %v", err)
+	}
+	if want := claudeIDs(25); !slices.Equal(ids(ms), want) {
+		t.Errorf("listed %d models, want all 25", len(ms))
+	}
+	for i, got := range l.limits {
+		if got != "5" {
+			t.Errorf("page %d asked with limit %q, want the URL's own 5 (all: %q)", i, got, l.limits)
+		}
+	}
+	if len(l.limits) < 2 {
+		t.Errorf("asked %d pages, want the list paged", len(l.limits))
 	}
 }

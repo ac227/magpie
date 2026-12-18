@@ -922,15 +922,19 @@ func FetchURL(ctx context.Context, url, key string, anthropic bool, headers map[
 // being asked until it says so.
 const modelPages = 20
 
-// PageLimit is the page size asked of a list that pages, which Anthropic
-// accepts: a real catalog of its own fits in one or two pages of it.
+// PageLimit is the page size first asked of a list that pages, which
+// Anthropic accepts: a real catalog of its own fits in one or two pages of
+// it. A vendor that takes only smaller pages is asked without a limit
+// instead (Paged), rather than at a cap guessed for it.
 const PageLimit = 1000
 
 // fetchOne asks the model list at url to its end: the first page as the
 // URL stands, and every page after it with the id it ended at (Paged), so
 // a list that pages is the whole list and not the twenty of its first
 // page — a base whose only list is a paged one (Anthropic's own) has no
-// other answer to fall back on, and was left with none (#1006).
+// other answer to fall back on, and was left with none (#1006). A vendor
+// that refuses the page size PageLimit asks for is asked without one, so
+// a list that takes only small pages is still read whole (#10593).
 func fetchOne(ctx context.Context, url, key string, anthropic bool, headers map[string]string) ([]Model, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -954,9 +958,18 @@ func fetchOne(ctx context.Context, url, key string, anthropic bool, headers map[
 // for one page, at the URL given, and says whether another page follows
 // and the id it starts after. The first page is asked at list as it
 // stands, so a list that does not page is asked exactly as it always was,
-// and each page after it at the same list with limit=PageLimit and
-// after_id set to the id the page before ended at. It stops when a page
-// says none follows.
+// and each page after it at the same list with after_id set to the id the
+// page before ended at, and with limit=PageLimit unless the list's own URL
+// names a limit already (which is kept, as the user wrote it for that
+// vendor). It stops when a page says none follows.
+//
+// A vendor may take only smaller pages, and answer a page that carries
+// limit=PageLimit with 400 or 422. That page is asked once more with
+// after_id alone, the form the first page was answered in; a list that
+// answers it is asked without a limit for the rest of itself. So a vendor
+// that refuses the page size costs one extra request and is still read
+// whole, while one that takes PageLimit pays nothing for it. The refused
+// limit is not retried a second time, and the error text is not read.
 //
 // What does not stop it leaves the list unread, and an unread list is no
 // answer at all, as a page of it was (#904): a page that fails, a list
@@ -970,21 +983,48 @@ func fetchOne(ctx context.Context, url, key string, anthropic bool, headers map[
 // the shape it reads, pages it here rather than with a rule of its own
 // (provider.kiloModels).
 func Paged(list string, page func(at string) (more bool, last string, err error)) error {
+	// pageAt is the list as page after a page that ended at after: its
+	// query with after_id set, and with limit=PageLimit when limit is
+	// wanted and the list's URL does not name a limit of its own.
+	pageAt := func(after string, limit bool) (string, error) {
+		u, err := url.Parse(list)
+		if err != nil {
+			return "", fmt.Errorf("%s: not a URL to page: %w", list, err)
+		}
+		q := u.Query()
+		q.Set("after_id", after)
+		switch {
+		case !limit:
+			q.Del("limit")
+		case !q.Has("limit"):
+			q.Set("limit", strconv.Itoa(PageLimit))
+		}
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
 	after := ""
+	limited := true // the list's pages are asked with a limit until one is refused
 	for n := 0; ; n++ {
 		at := list
 		if after != "" {
-			u, err := url.Parse(list)
-			if err != nil {
-				return fmt.Errorf("%s: not a URL to page: %w", list, err)
+			var err error
+			if at, err = pageAt(after, limited); err != nil {
+				return err
 			}
-			q := u.Query()
-			q.Set("after_id", after)
-			q.Set("limit", strconv.Itoa(PageLimit))
-			u.RawQuery = q.Encode()
-			at = u.String()
 		}
 		more, last, err := page(at)
+		if err != nil && limited && after != "" && limitRefused(err) {
+			// the limit this page carried is one the vendor will not take:
+			// ask the same page once more as the first one was asked, and
+			// ask the rest of the list the same way if it answers
+			bare, berr := pageAt(after, false)
+			if berr != nil {
+				return err
+			}
+			if more, last, err = page(bare); err == nil {
+				limited = false
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -999,6 +1039,18 @@ func Paged(list string, page func(at string) (more bool, last string, err error)
 		}
 		after = last
 	}
+}
+
+// limitRefused reports whether err is a page the vendor refused as it was
+// asked, 400 or 422 — the statuses a page size it does not take is
+// answered with. Any other failure is not the limit's, and the page is not
+// asked twice for it.
+func limitRefused(err error) bool {
+	var le *ListError
+	if !errors.As(err, &le) {
+		return false
+	}
+	return le.Status == http.StatusBadRequest || le.Status == http.StatusUnprocessableEntity
 }
 
 // fetchPage asks one page of the model list at url, and says whether
